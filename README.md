@@ -27,7 +27,9 @@ scrap/
 │   ├── model.h
 │   ├── tokenizer.h
 │   ├── cuda_ctx.h
-│   └── server.h
+│   ├── server.h
+│   ├── safetensors.h
+│   └── kv_cache.h
 ├── src/
 │   ├── main.cpp
 │   ├── tensor.cpp
@@ -74,7 +76,9 @@ curl http://localhost:8080/v1/chat/completions \
     "model": "local",
     "messages": [{"role":"user","content":"Hello"}],
     "stream": true,
-    "max_tokens": 128
+    "max_tokens": 128,
+    "temperature": 0.7,
+    "top_p": 0.9
   }'
 ```
 
@@ -87,19 +91,28 @@ curl http://localhost:8080/v1/chat/completions \
 | `gemv_nf4_kernel` | ✅ | Correct, slow (atomic-add GEMV) |
 | RMSNorm kernel | ✅ | |
 | BPE tokenizer (Qwen2.5) | ✅ | |
-| OpenAI `/v1/chat/completions` + SSE | ✅ | cpp-httplib |
+| OpenAI `/v1/chat/completions` + SSE | ✅ | + temperature / top-p sampling |
 | Model shape allocation | ✅ | Qwen2.5-7B dims |
-| safetensors → NF4 weight loading | ❌ | Next milestone |
-| Attention + RoPE + KV cache | ❌ | `forward()` currently returns zeros |
-| cuBLASLt prefill path | ❌ | Needed for high tok/s |
-| Sampling (top-p / temp / rep-penalty) | ❌ | |
+| safetensors → NF4 weight loading | ✅ | Sharded + single-file, QKV fuse |
+| Real `forward()` | ✅ | Embed → layers → RoPE → SDPA → MLP → lm_head |
+| RoPE / SDPA / SiLU / add / embed kernels | ✅ | |
+| cuBLASLt prefill path | ❌ | Next milestone |
+| Warp-specialized GEMV | ❌ | Next milestone |
 
-## Next milestones (in order)
+## Honest caveats
 
-1. **`load_weights_from_safetensors()`** — mmap shards, BF16 → NF4 pack per tensor (~150 LOC).
-2. **Real `forward()`** — embed → layers (RMSNorm → QKV → RoPE → KV cache → SDPA → O → residual → MLP) → final norm → lm_head (~250 LOC). Kernels already present.
-3. Replace `gemv_nf4_kernel` with cuBLASLt GEMM (prefill) + warp-specialized GEMV (decode) for swage-class throughput.
+1. `forward()` is O(n_layers) sequential kernel launches per token (~340 launches/token). Expect single-digit tok/s until GEMV is replaced.
+2. `gemv_nf4_kernel` uses `atomicAdd` on a float reinterpretation of BF16 — correct but fragile; replace with warp-reduce + single write for production.
+3. SDPA decode allocates `pos+1` floats of shared memory per head.
+4. RoPE assumes non-interleaved layout (Qwen2.5 style).
+5. NF4 block size is fixed at 64 (QLoRA codebook).
+
+## Next milestones
+
+1. Replace `gemv_nf4_kernel` with a proper warp-specialized GEMV (decode) and cuBLASLt path (prefill).
+2. Optional: FlashAttention-style tiled SDPA for longer contexts.
+3. Sampling improvements (repetition penalty, min-p, etc.).
 
 ## License
 
-MIT (or choose your own).
+MIT
